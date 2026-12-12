@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react';
-import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from './AuthContext.jsx';
 import { api, money } from './api.js';
 
@@ -73,7 +73,6 @@ function Header() {
       <nav id="primary-navigation" className={`main-nav ${mobileMenuOpen ? 'mobile-open' : ''}`} aria-label="Main navigation">
         <Link to="/#listings" onClick={() => setMobileMenuOpen(false)}>Explore land</Link>
         <Link to="/compare" onClick={() => setMobileMenuOpen(false)}>Compare{compareIds.length ? ` (${compareIds.length})` : ''}</Link>
-        <Link to="/practicals" onClick={() => setMobileMenuOpen(false)}>Lab practicals</Link>
         {user?.role === 'user' && <Link to="/dashboard" onClick={() => setMobileMenuOpen(false)}>My space</Link>}
         {user?.role === 'user' && <Link to="/profile" onClick={() => setMobileMenuOpen(false)}>My profile</Link>}
         {user?.role === 'admin' && <Link to="/admin" onClick={() => setMobileMenuOpen(false)}>Admin</Link>}
@@ -609,27 +608,62 @@ function SharedProfilePage() {
   );
 }
 
+function PasswordInput(props) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <span className="password-input-wrap">
+      <input {...props} type={visible ? 'text' : 'password'} />
+      <button
+        className="password-visibility-toggle"
+        type="button"
+        aria-label={visible ? 'Hide password' : 'Show password'}
+        aria-pressed={visible}
+        onClick={() => setVisible((current) => !current)}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+          <circle cx="12" cy="12" r="3" />
+          {!visible && <path d="m3 3 18 18" />}
+        </svg>
+      </button>
+    </span>
+  );
+}
+
 function AuthPage({ admin = false, mode = 'login' }) {
-  const { signIn, register, registerAdmin, user } = useAuth();
+  const { signIn, register, setupAdmin, user } = useAuth();
   const navigate = useNavigate();
-  const isAdminRegister = mode === 'admin-register';
-  const [selectedRole, setSelectedRole] = useState(admin || isAdminRegister ? 'admin' : 'user');
-  const [form, setForm] = useState({ name: '', email: '', password: '', inviteCode: '' });
+  const location = useLocation();
+  const createAdminRequested = admin && new URLSearchParams(location.search).get('createAdmin') === '1';
+  const [selectedRole, setSelectedRole] = useState(admin ? 'admin' : 'user');
+  const registeringAdmin = admin || (mode === 'register' && selectedRole === 'admin');
+  const [form, setForm] = useState({ name: '', email: '', password: '' });
   const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
   const [busy, setBusy] = useState(false);
-  if (user) return <Navigate to={user.role === 'admin' ? '/admin' : '/dashboard'} replace />;
+
+  useEffect(() => {
+    setError('');
+    setSuccess('');
+  }, [admin, mode]);
+
+  if (user) return <Navigate to={user.role === 'admin' ? (createAdminRequested ? '/admin?createAdmin=1' : '/admin') : '/dashboard'} replace />;
 
   async function submit(event) {
     event.preventDefault();
     setBusy(true);
     setError('');
+    setSuccess('');
     try {
-      const signedInUser = mode === 'register'
-        ? await register(form)
-        : isAdminRegister
-          ? await registerAdmin({ name: form.name, email: form.email, password: form.password, invite_code: form.inviteCode })
-        : await signIn({ email: form.email, password: form.password, role: selectedRole });
-      navigate(signedInUser.role === 'admin' ? '/admin' : '/dashboard');
+      if (mode === 'register') {
+        const result = registeringAdmin ? await setupAdmin(form) : await register(form);
+        setSuccess(result.message);
+      } else {
+        const signedInUser = await signIn({ email: form.email, password: form.password, role: selectedRole });
+        navigate(signedInUser.role === 'admin'
+          ? (createAdminRequested ? '/admin?createAdmin=1' : '/admin')
+          : '/dashboard');
+      }
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -638,35 +672,122 @@ function AuthPage({ admin = false, mode = 'login' }) {
   }
 
   return (
-    <main className="auth-page">
-      <div className="auth-art"><img src="https://images.unsplash.com/photo-1472396961693-142e6e269027?auto=format&fit=crop&w=1100&q=85" alt="" /><div className="auth-art-copy"><span className="eyebrow">A PLACE TO BEGIN</span><h2>Every good thing<br />starts with <em>ground.</em></h2></div></div>
+    <main className="auth-page auth-simple">
       <section className="auth-content">
         <Link to="/" className="brand auth-brand"><span className="brand-mark">L</span>Land-Rental<span className="brand-dot">.</span></Link>
         <div className="auth-form-wrap">
-          <span className="eyebrow">{mode === 'register' ? 'JOIN THE COMMUNITY' : isAdminRegister ? 'ADMIN INVITATION' : selectedRole === 'admin' ? 'LAND-RENTAL · ADMIN' : 'WELCOME BACK'}</span>
-          <h1>{mode === 'register' ? 'Find land to get started.' : isAdminRegister ? 'Create an admin account.' : selectedRole === 'admin' ? 'Admin sign in.' : 'Good to see you.'}</h1>
-          <p>{mode === 'register' ? 'Create a renter account and start exploring.' : isAdminRegister ? 'Create your administrator account with your own name and a valid invitation code.' : selectedRole === 'admin' ? 'Sign in with your administrator account.' : 'Sign in to pick up where you left off.'}</p>
+          <span className="eyebrow">{mode === 'register' ? (registeringAdmin ? 'ADMIN SETUP' : 'JOIN THE COMMUNITY') : selectedRole === 'admin' ? 'LAND-RENTAL · ADMIN' : 'WELCOME BACK'}</span>
+          <h1>{mode === 'register' ? (registeringAdmin ? 'Create an admin account.' : 'Find land to get started.') : selectedRole === 'admin' ? 'Admin sign in.' : 'Good to see you.'}</h1>
+          <p>{mode === 'register' ? (registeringAdmin ? 'Create the first admin account before signing in. Once setup is complete, only signed-in admins can add more admins.' : 'Create a renter account and start exploring.') : selectedRole === 'admin' ? 'Sign in with your administrator account.' : 'Sign in to pick up where you left off.'}</p>
           {error && <div className="notice notice-error">{error}</div>}
-          <form onSubmit={submit} className="form-stack">
-            {(mode === 'register' || isAdminRegister) && <label className="form-label">Your name<input required minLength="2" maxLength="80" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="e.g. Aanya Sharma" autoComplete="name" /></label>}
+          {createAdminRequested && <div className="notice notice-success">Sign in with an existing admin account to open the admin account creation form.</div>}
+          {success ? <div className="notice notice-success">{success}<p><Link to={registeringAdmin ? '/admin/login' : '/login'}>Sign in with the same email and password</Link></p></div> : <form onSubmit={submit} className="form-stack">
+            {mode === 'register' && !admin && <div className="role-selector" role="radiogroup" aria-label="Choose account type">
+              <button type="button" role="radio" aria-checked={!registeringAdmin} className={!registeringAdmin ? 'selected' : ''} onClick={() => setSelectedRole('user')}>Renter / User</button>
+              <button type="button" role="radio" aria-checked={registeringAdmin} className={registeringAdmin ? 'selected' : ''} onClick={() => setSelectedRole('admin')}>Admin</button>
+            </div>}
+            {mode === 'register' && <label className="form-label">Your name<input required minLength="2" maxLength="80" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="e.g. Aanya Sharma" autoComplete="name" /></label>}
             {mode === 'login' && <div className="role-selector" role="radiogroup" aria-label="Select account type">
               <button type="button" role="radio" aria-checked={selectedRole === 'user'} className={selectedRole === 'user' ? 'selected' : ''} onClick={() => setSelectedRole('user')}>Renter / User</button>
               <button type="button" role="radio" aria-checked={selectedRole === 'admin'} className={selectedRole === 'admin' ? 'selected' : ''} onClick={() => setSelectedRole('admin')}>Admin</button>
             </div>}
-            <label className="form-label">Email address<input required type="email" pattern={mode === 'register' || isAdminRegister || selectedRole === 'user' ? '[^\\s@]+@gmail\\.com' : undefined} title={mode === 'register' || isAdminRegister || selectedRole === 'user' ? 'Use a Gmail address ending in @gmail.com' : undefined} value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} placeholder={mode === 'login' && selectedRole === 'admin' ? 'admin.land.rental.demo@gmail.com' : 'you@gmail.com'} autoComplete="email" /></label>
-            <label className="form-label">Password<input required type="password" minLength={mode === 'login' ? undefined : 8} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder={mode === 'login' ? 'Enter your password' : 'At least 8 characters'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /></label>
-            {isAdminRegister && <label className="form-label">Admin invitation code<input required type="password" autoComplete="one-time-code" value={form.inviteCode} onChange={(event) => setForm({ ...form, inviteCode: event.target.value })} placeholder="Enter the private code" /></label>}
-            <button className="button button-green button-full auth-submit" disabled={busy}>{busy ? 'One moment…' : mode === 'register' ? 'Create my account' : isAdminRegister ? 'Create admin account' : 'Sign in'} <span>↗</span></button>
-          </form>
-          {mode === 'register' && <p className="auth-switch">Already have an account? <Link to="/login">Log in</Link></p>}
-          {isAdminRegister && <p className="auth-switch">Already have an admin account? <Link to="/admin/login">Sign in</Link></p>}
-          {mode === 'login' && <p className="auth-switch">{selectedRole === 'admin' ? 'Need an admin account?' : 'New to Land-Rental?'} <Link to={selectedRole === 'admin' ? '/admin/register' : '/register'}>{selectedRole === 'admin' ? 'Create an admin account' : 'Create a user account'}</Link></p>}
+            <label className="form-label">Email address<input required type="email" pattern={mode === 'register' || selectedRole === 'user' ? '[^\\s@]+@gmail\\.com' : undefined} title={mode === 'register' || selectedRole === 'user' ? 'Use a Gmail address ending in @gmail.com' : undefined} value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} placeholder={mode === 'login' && selectedRole === 'admin' ? 'admin@gmail.com' : 'you@gmail.com'} autoComplete="email" /></label>
+            <label className="form-label">Password<PasswordInput required minLength={mode === 'login' ? undefined : 8} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder={mode === 'login' ? 'Enter your password' : 'At least 8 characters'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /></label>
+            <button className="button button-green button-full auth-submit" disabled={busy}>{busy ? 'One moment…' : mode === 'register' ? (registeringAdmin ? 'Create admin account' : 'Create my account') : 'Sign in'} <span>↗</span></button>
+          </form>}
+          {mode === 'login' && <div className="auth-help-links"><Link to="/forgot-password">Forgot password?</Link></div>}
+          {mode === 'register' && <p className="auth-switch">Already have an account? <Link to={registeringAdmin ? '/admin/login' : '/login'}>Log in</Link></p>}
+          {mode === 'login' && selectedRole === 'user' && <p className="auth-switch">New to Land-Rental? <Link to="/register">Create a user account</Link></p>}
+          {mode === 'login' && admin && <p className="auth-switch">First time setting up admin access? <Link to="/admin/register">Create admin account</Link></p>}
+          {mode === 'register' && registeringAdmin && <p className="auth-switch"><Link to="/admin/login">← Back to admin sign in</Link></p>}
           {mode === 'login' && admin && <p className="auth-switch"><Link to="/login">← Back to renter sign in</Link></p>}
         </div>
         <span className="auth-legal">By continuing, you agree to use Land-Rental responsibly.</span>
       </section>
+      <aside className="auth-art auth-simple-art">
+        <img src="https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1500&q=85" alt="Open green fields in warm evening light" />
+        <div className="auth-art-copy"><span className="eyebrow">LAND-RENTAL · FIND YOUR GROUND</span><h2>Room to grow.<br /><em>Ground to begin.</em></h2></div>
+      </aside>
     </main>
   );
+}
+
+function EmailRequestPage() {
+  const [email, setEmail] = useState('');
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const result = await api('/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+      setSuccess(result.message);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <main className="auth-page auth-simple"><section className="auth-content">
+    <Link to="/" className="brand auth-brand"><span className="brand-mark">L</span>Land-Rental<span className="brand-dot">.</span></Link>
+    <div className="auth-form-wrap"><span className="eyebrow">ACCOUNT RECOVERY</span>
+      <h1>Reset your password.</h1>
+      <p>Enter your account email and we will send a secure reset link.</p>
+      {error && <div className="notice notice-error">{error}</div>}
+      {success ? <div className="notice notice-success">{success}</div> : <form className="form-stack" onSubmit={submit}>
+        <label className="form-label">Email address<input required type="email" pattern="[^\\s@]+@gmail\\.com" title="Use a Gmail address ending in @gmail.com" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@gmail.com" /></label>
+        <button className="button button-green button-full auth-submit" disabled={busy}>{busy ? 'Sending…' : 'Send reset link'} <span>↗</span></button>
+      </form>}
+      <p className="auth-switch"><Link to="/login">← Back to sign in</Link></p>
+    </div><span className="auth-legal">Land-Rental account support</span>
+  </section></main>;
+}
+
+function ResetPasswordPage() {
+  const [searchParams] = useSearchParams();
+  const token = searchParams.get('token') || '';
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [error, setError] = useState(token ? '' : 'The password reset link is missing its token.');
+  const [success, setSuccess] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    setError('');
+    setSuccess('');
+    if (password !== confirmPassword) {
+      setError('The passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api('/auth/reset-password', { method: 'POST', body: JSON.stringify({ token, password }) });
+      setSuccess(result.message);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <main className="auth-page auth-simple"><section className="auth-content">
+    <Link to="/" className="brand auth-brand"><span className="brand-mark">L</span>Land-Rental<span className="brand-dot">.</span></Link>
+    <div className="auth-form-wrap"><span className="eyebrow">ACCOUNT RECOVERY</span><h1>Choose a new password.</h1>
+      <p>Use a password with at least 8 characters.</p>{error && <div className="notice notice-error">{error}{(!token || error.includes('invalid') || error.includes('expired')) && <p><Link to="/forgot-password">Request a new reset link</Link></p>}</div>}
+      {success ? <><div className="notice notice-success">{success}</div><Link className="button button-green button-full" to="/login">Continue to sign in <span>↗</span></Link></> : <form className="form-stack" onSubmit={submit}>
+        <label className="form-label">New password<PasswordInput required minLength="8" maxLength="72" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+        <label className="form-label">Confirm new password<PasswordInput required minLength="8" maxLength="72" autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} /></label>
+        <button className="button button-green button-full auth-submit" disabled={busy || !token}>{busy ? 'Updating…' : 'Update password'} <span>↗</span></button>
+      </form>}
+      <p className="auth-switch"><Link to="/login">← Back to sign in</Link></p>
+    </div><span className="auth-legal">Land-Rental account support</span>
+  </section></main>;
 }
 
 function ComparePage() {
@@ -768,11 +889,17 @@ function readImageFile(file) {
 }
 
 function AdminPage() {
+  const { user, registerAdmin } = useAuth();
+  const [searchParams] = useSearchParams();
   const [overview, setOverview] = useState({ stats: {}, listings: [], inquiries: [] });
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(emptyListing);
   const [busy, setBusy] = useState(false);
+  const [showAdminForm, setShowAdminForm] = useState(searchParams.get('createAdmin') === '1');
+  const [adminForm, setAdminForm] = useState({ name: '', email: '', password: '' });
+  const [adminAccountBusy, setAdminAccountBusy] = useState(false);
+  const [adminAccountNotice, setAdminAccountNotice] = useState({ type: '', message: '' });
 
   async function refresh() {
     try {
@@ -831,11 +958,32 @@ function AdminPage() {
     }
   }
 
-  const { user } = useAuth();
+  async function createAdminAccount(event) {
+    event.preventDefault();
+    setAdminAccountBusy(true);
+    setAdminAccountNotice({ type: '', message: '' });
+    try {
+      const result = await registerAdmin(adminForm);
+      setAdminAccountNotice({ type: 'success', message: result.message });
+      setAdminForm({ name: '', email: '', password: '' });
+    } catch (requestError) {
+      setAdminAccountNotice({ type: 'error', message: requestError.message });
+    } finally {
+      setAdminAccountBusy(false);
+    }
+  }
+
   return (
     <main className="admin-page page-shell">
-      <div className="admin-heading"><div><span className="eyebrow">LAND-RENTAL · CONTROL PANEL</span><h1>Good morning, {user?.name}.</h1><p>A clear view of the places and people on Land-Rental.</p></div><button className="button button-dark" onClick={startCreate}>＋ Add a listing</button></div>
+      <div className="admin-heading"><div><span className="eyebrow">LAND-RENTAL · CONTROL PANEL</span><h1>Good morning, {user?.name}.</h1><p>A clear view of the places and people on Land-Rental.</p></div><div className="admin-heading-actions"><button className="button button-outline" aria-expanded={showAdminForm} onClick={() => { setShowAdminForm((visible) => !visible); setAdminAccountNotice({ type: '', message: '' }); }}>＋ Create admin account</button><button className="button button-dark" onClick={startCreate}>＋ Add a listing</button></div></div>
       {error && <div className="notice notice-error">{error}</div>}
+      {showAdminForm && <section className="admin-section admin-account-section"><div className="dashboard-section-title"><div><span className="eyebrow">ADMIN ACCESS</span><h2>Create an admin account</h2></div></div><p className="admin-account-help">Only a signed-in administrator can create admin accounts. The new administrator can sign in right away with the email and password set here.</p>
+        {adminAccountNotice.message && <div className={`notice notice-${adminAccountNotice.type}`}>{adminAccountNotice.message}</div>}
+        <form className="form-stack" onSubmit={createAdminAccount}>
+          <div className="form-grid"><label className="form-label">Admin name<input required minLength="2" maxLength="80" autoComplete="name" value={adminForm.name} onChange={(event) => setAdminForm({ ...adminForm, name: event.target.value })} placeholder="e.g. Aanya Sharma" /></label><label className="form-label">Admin Gmail<input required type="email" pattern={'[^\\s@]+@gmail\\.com'} title="Use a Gmail address ending in @gmail.com" autoComplete="email" value={adminForm.email} onChange={(event) => setAdminForm({ ...adminForm, email: event.target.value })} placeholder="admin@gmail.com" /></label><label className="form-label">Temporary password<PasswordInput required minLength="8" maxLength="72" autoComplete="new-password" value={adminForm.password} onChange={(event) => setAdminForm({ ...adminForm, password: event.target.value })} placeholder="At least 8 characters" /></label></div>
+          <div className="modal-actions"><button className="button button-green" disabled={adminAccountBusy}>{adminAccountBusy ? 'Creating…' : 'Create admin account'} <span>↗</span></button></div>
+        </form>
+      </section>}
       <div className="stats-grid">
         <div className="stat-card"><span>ALL LISTINGS</span><strong>{overview.stats.listings ?? '—'}</strong><small>Places on Land-Rental</small></div>
         <div className="stat-card stat-highlight"><span>AVAILABLE</span><strong>{overview.stats.available ?? '—'}</strong><small>Ready for a new plan</small></div>
@@ -843,8 +991,8 @@ function AdminPage() {
         <div className="stat-card"><span>INQUIRIES</span><strong>{overview.stats.inquiries ?? '—'}</strong><small>Conversations started</small></div>
       </div>
       <section className="admin-section"><div className="dashboard-section-title"><div><span className="eyebrow">THE LAND LIBRARY</span><h2>Manage listings</h2></div><span className="count-pill">{overview.listings.length} total</span></div>
-        <div className="table-wrap"><table className="data-table"><thead><tr><th>LAND</th><th>OWNER</th><th>AREA</th><th>MONTHLY RENT</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>
-          {overview.listings.map((listing) => <tr key={listing.id}><td><div className="table-land"><img src={listing.image_url || fallbackImage} alt="" /><span><strong>{listing.title}</strong><small>{listing.location}</small></span></div></td><td>{listing.owner_name || 'Owner not set'}<small className="table-owner-email">{listing.owner_email}</small></td><td>{listing.area_acres} ac</td><td>{money(listing.monthly_price)}</td><td><span className={`status-pill status-${listing.status}`}>{listing.status}</span></td><td><div className="table-actions"><button onClick={() => startEdit(listing)}>Edit</button><button className="delete-action" onClick={() => deleteListing(listing.id)}>Delete</button></div></td></tr>)}
+        <div className="table-wrap"><table className="data-table"><thead><tr><th>LAND</th><th>LAND OWNER</th><th>AREA</th><th>MONTHLY RENT</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>
+          {overview.listings.map((listing) => <tr key={listing.id}><td><div className="table-land"><img src={listing.image_url || fallbackImage} alt="" /><span><strong>{listing.title}</strong><small>{listing.location}</small></span></div></td><td>{listing.owner_name || 'Owner name not provided'}<small className="table-owner-email">{listing.owner_email}</small></td><td>{listing.area_acres} ac</td><td>{money(listing.monthly_price)}</td><td><span className={`status-pill status-${listing.status}`}>{listing.status}</span></td><td><div className="table-actions"><button onClick={() => startEdit(listing)}>Edit</button><button className="delete-action" onClick={() => deleteListing(listing.id)}>Delete</button></div></td></tr>)}
           {!overview.listings.length && <tr><td colSpan="6" className="table-empty">No listings yet. Add the first place to the library.</td></tr>}
         </tbody></table></div>
       </section>
@@ -900,53 +1048,6 @@ function AdminPage() {
   );
 }
 
-function PracticalsPage() {
-  const [monthly, setMonthly] = useState(18000);
-  const [months, setMonths] = useState(12);
-  const [checks, setChecks] = useState([false, false, false]);
-  const [apiStatus, setApiStatus] = useState('');
-  const [apiError, setApiError] = useState('');
-
-  async function checkApi() {
-    setApiStatus('Loading live listings…');
-    setApiError('');
-    try {
-      const result = await api('/listings');
-      setApiStatus(`API fetch successful — ${result.listings.length} available listings received.`);
-    } catch (error) {
-      setApiStatus('');
-      setApiError(error.message);
-    }
-  }
-
-  const labs = [
-    ['01', 'Semantic page structure', 'Semantic HTML landmarks used throughout the marketplace, dashboard and practicals.'],
-    ['02', 'CSS layout & responsive grid', 'Responsive listing grid, card layouts, mobile navigation and breakpoints.'],
-    ['03', 'Git version control', 'Project structure is ready for Git; initialize with git init and track your milestones.'],
-    ['04', 'Responsive navigation', 'The shared navigation adapts to narrow screens and keeps role-based destinations clear.'],
-    ['05', 'JavaScript theme switching', 'Use the moon/sun control in the header to switch and save light/dark theme preference.'],
-    ['06', 'ES6 lease calculator', 'Estimate your total lease cost for a selected monthly rent and lease duration.'],
-    ['07', 'Form validation', 'Sign-up, listing forms and inquiries use required fields, type checks and length constraints.'],
-    ['08', 'DOM checklist', 'An interactive checklist below keeps track of basic land-visit questions.'],
-    ['09', 'API fetch integration', 'Fetch available listings from the Express API using the live check below.'],
-  ];
-
-  return (
-    <main className="practicals-page page-shell">
-      <div className="practicals-hero"><span className="eyebrow">FRONT-END WEB DEVELOPMENT · LAB RECORD</span><h1>Built to learn.<br /><em>Ready to grow.</em></h1><p>All nine lab practicals are represented in this working marketplace—from semantic HTML and responsive layouts to ES6 calculations and a live backend API.</p></div>
-      <div className="lab-layout"><section className="lab-list"><div className="dashboard-section-title"><div><span className="eyebrow">THE COMPLETE SET</span><h2>Nine practicals, one project.</h2></div></div>
-        {labs.map(([number, title, description]) => <article className="lab-row" key={number}><span className="lab-number">{number}</span><div><h3>{title}</h3><p>{description}</p></div><span className="lab-check">✓</span></article>)}
-      </section>
-      <aside className="lab-widgets">
-        <section className="widget-card"><span className="eyebrow">PRACTICAL 06 · ES6</span><h2>Lease calculator</h2><p>Plan the total rent for your lease period.</p><label className="form-label">Monthly rent<input type="number" min="0" value={monthly} onChange={(event) => setMonthly(Number(event.target.value))} /></label><label className="form-label">Lease duration (months)<input type="number" min="1" max="120" value={months} onChange={(event) => setMonths(Number(event.target.value))} /></label><div className="calculator-total"><span>Estimated total</span><strong>{money(monthly * months)}</strong></div></section>
-        <section className="widget-card checklist-card"><span className="eyebrow">PRACTICAL 08 · CHECKLIST</span><h2>Before a site visit</h2>{['Check the access road', 'Ask about water availability', 'Confirm permitted land use'].map((item, index) => <label className="check-row" key={item}><input type="checkbox" checked={checks[index]} onChange={() => setChecks(checks.map((checked, i) => i === index ? !checked : checked))} /><span>{item}</span></label>)}<small>{checks.filter(Boolean).length} of 3 checked</small></section>
-        <section className="widget-card api-widget"><span className="eyebrow">PRACTICAL 09 · API</span><h2>Live data, not a mock.</h2><p>Connect to the backend and fetch current listings.</p><button className="button button-green button-full" onClick={checkApi}>Fetch available land <span>↗</span></button>{apiStatus && <div className="notice notice-success">{apiStatus}</div>}{apiError && <div className="notice notice-error">{apiError}</div>}</section>
-      </aside></div>
-      <Footer />
-    </main>
-  );
-}
-
 function ProtectedRoute({ children, role }) {
   const { user, loading } = useAuth();
   const location = useLocation();
@@ -963,6 +1064,17 @@ function SignedInRoute({ children }) {
   return children;
 }
 
+function RequireSession() {
+  const { user, loading } = useAuth();
+  const location = useLocation();
+  if (loading) return <main className="page-shell"><div className="loading-panel" /></main>;
+  if (!user) {
+    const loginPath = location.pathname.startsWith('/admin') ? '/admin/login' : '/login';
+    return <Navigate to={loginPath} state={{ from: location }} replace />;
+  }
+  return <Outlet />;
+}
+
 export default function App() {
   const [theme] = useState(localStorage.getItem('lrental_theme') || 'light');
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
@@ -971,19 +1083,22 @@ export default function App() {
       <div className="app-shell">
         <Header />
         <Routes>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/listings/:id" element={<ListingDetail />} />
-          <Route path="/compare" element={<ComparePage />} />
           <Route path="/login" element={<AuthPage />} />
           <Route path="/admin/login" element={<AuthPage admin />} />
-          <Route path="/admin/register" element={<AuthPage admin mode="admin-register" />} />
+          <Route path="/admin/register" element={<AuthPage admin mode="register" />} />
           <Route path="/register" element={<AuthPage mode="register" />} />
-          <Route path="/dashboard" element={<ProtectedRoute role="user"><UserDashboard /></ProtectedRoute>} />
-          <Route path="/profile" element={<ProtectedRoute role="user"><ProfilePage /></ProtectedRoute>} />
-          <Route path="/members/:id" element={<SignedInRoute><SharedProfilePage /></SignedInRoute>} />
-          <Route path="/admin" element={<ProtectedRoute role="admin"><AdminPage /></ProtectedRoute>} />
-          <Route path="/practicals" element={<PracticalsPage />} />
-          <Route path="*" element={<main className="page-shell not-found"><span className="eyebrow">404 · THIS PLACE ISN'T ON THE MAP</span><h1>Well, that's a plot twist.</h1><Link className="button button-green" to="/">Return to Land-Rental</Link></main>} />
+          <Route path="/forgot-password" element={<EmailRequestPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route element={<RequireSession />}>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/listings/:id" element={<ListingDetail />} />
+            <Route path="/compare" element={<ComparePage />} />
+            <Route path="/dashboard" element={<ProtectedRoute role="user"><UserDashboard /></ProtectedRoute>} />
+            <Route path="/profile" element={<ProtectedRoute role="user"><ProfilePage /></ProtectedRoute>} />
+            <Route path="/members/:id" element={<SignedInRoute><SharedProfilePage /></SignedInRoute>} />
+            <Route path="/admin" element={<ProtectedRoute role="admin"><AdminPage /></ProtectedRoute>} />
+            <Route path="*" element={<main className="page-shell not-found"><span className="eyebrow">404 · THIS PLACE ISN'T ON THE MAP</span><h1>Well, that's a plot twist.</h1><Link className="button button-green" to="/">Return to Land-Rental</Link></main>} />
+          </Route>
         </Routes>
       </div>
     </CompareProvider>

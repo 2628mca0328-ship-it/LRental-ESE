@@ -3,15 +3,17 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { timingSafeEqual } = require('node:crypto');
+const nodemailer = require('nodemailer');
+const { createHash, randomBytes } = require('node:crypto');
 const path = require('node:path');
 const db = require('./db');
 
 const app = express();
 const port = Number(process.env.PORT) || 4000;
 const jwtSecret = process.env.JWT_SECRET || 'local-development-secret-change-me';
-const adminSignupKey = (process.env.ADMIN_SIGNUP_KEY || '').trim();
+const appUrl = (process.env.APP_URL || process.env.CLIENT_ORIGIN || 'http://localhost:5173').replace(/\/+$/, '');
 const landUseTypes = ['Agriculture', 'Residential', 'Orchard', 'Commercial', 'Recreation'];
+let mailTransport;
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }));
 app.use(express.json({ limit: '15mb' }));
@@ -40,18 +42,6 @@ function requireRole(role) {
     if (req.user.role !== role) return res.status(403).json({ error: 'You do not have permission to do that.' });
     return next();
   };
-}
-
-function optionalAuthenticate(req, res, next) {
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '');
-  if (token) {
-    try {
-      req.user = jwt.verify(token, jwtSecret);
-    } catch {
-      req.user = null;
-    }
-  }
-  return next();
 }
 
 function listingResponse(listing, includeOwnerEmail = false, isFavorite = false) {
@@ -87,6 +77,82 @@ function isGmailAddress(email) {
   return /^[^\s@]+@gmail\.com$/i.test(email);
 }
 
+function getMailTransport() {
+  const host = (process.env.SMTP_HOST || '').trim();
+  const user = (process.env.SMTP_USER || '').trim();
+  const password = process.env.SMTP_PASSWORD || '';
+  if (!host || !user || !password) {
+    throw new Error('SMTP_HOST, SMTP_USER, and SMTP_PASSWORD must be configured to send password-reset emails.');
+  }
+  if (!mailTransport) {
+    const port = Number(process.env.SMTP_PORT || 587);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SMTP_PORT must be a valid port number.');
+    mailTransport = nodemailer.createTransport({
+      host,
+      port,
+      secure: process.env.SMTP_SECURE === 'true' || port === 465,
+      auth: { user, pass: password },
+    });
+  }
+  return mailTransport;
+}
+
+function hashAuthToken(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+async function sendAccountEmail(user, purpose) {
+  const recentToken = db.prepare(
+    "SELECT id FROM auth_tokens WHERE user_id = ? AND purpose = ? AND created_at >= datetime('now', '-1 minute')",
+  ).get(user.id, purpose);
+  if (recentToken) return false;
+
+  const token = randomBytes(32).toString('hex');
+  const tokenHash = hashAuthToken(token);
+  const route = 'reset-password';
+  const expiryHours = 1;
+  const link = `${appUrl}/${route}?token=${encodeURIComponent(token)}`;
+  const subject = 'Reset your Land-Rental password';
+  const action = 'reset your password';
+  const expiry = new Date(Date.now() + expiryHours * 60 * 60 * 1000).toISOString();
+  db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ?').run(user.id, purpose);
+  db.prepare('INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at) VALUES (?, ?, ?, ?)')
+    .run(user.id, purpose, tokenHash, expiry);
+  try {
+    const from = (process.env.MAIL_FROM || process.env.SMTP_USER || '').trim();
+    if (!from) throw new Error('MAIL_FROM or SMTP_USER must be configured to send password-reset emails.');
+    await getMailTransport().sendMail({
+      from,
+      to: user.email,
+      subject,
+      text: `Hello ${user.name},\n\nUse this link to ${action}:\n${link}\n\nThis link expires in ${expiryHours} hour${expiryHours === 1 ? '' : 's'}. If you did not request this, you can ignore this email.`,
+      html: `<p>Hello ${escapeHtml(user.name)},</p><p><a href="${escapeHtml(link)}">Click here to ${action}</a>.</p><p>This link expires in ${expiryHours} hour${expiryHours === 1 ? '' : 's'}. If you did not request this, you can ignore this email.</p>`,
+    });
+    return true;
+  } catch (error) {
+    db.prepare('DELETE FROM auth_tokens WHERE token_hash = ?').run(tokenHash);
+    throw error;
+  }
+}
+
+function escapeHtml(value) {
+  return value.replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character]);
+}
+
+function findAuthToken(token, purpose) {
+  if (typeof token !== 'string' || token.length !== 64 || !/^[a-f0-9]+$/i.test(token)) return null;
+  const tokenHash = hashAuthToken(token);
+  const record = db.prepare('SELECT * FROM auth_tokens WHERE token_hash = ? AND purpose = ?').get(tokenHash, purpose);
+  if (!record) return null;
+  if (Date.parse(record.expires_at) <= Date.now()) {
+    db.prepare('DELETE FROM auth_tokens WHERE id = ?').run(record.id);
+    return null;
+  }
+  return record;
+}
+
 function validateListing(body) {
   const required = ['title', 'location', 'land_use', 'description', 'benefits', 'owner_name', 'owner_email'];
   for (const key of required) {
@@ -109,34 +175,6 @@ function validateListing(body) {
   return null;
 }
 
-async function seedAdmin() {
-  const email = (process.env.ADMIN_EMAIL || 'admin.land.rental.demo@gmail.com').trim().toLowerCase();
-  if (!isGmailAddress(email)) {
-    throw new Error('ADMIN_EMAIL must be a Gmail address ending in @gmail.com.');
-  }
-  const defaultName = 'Land-Rental Administrator';
-  const existing = db.prepare('SELECT id, name, role FROM users WHERE email = ?').get(email);
-  if (existing && existing.role !== 'admin') {
-    throw new Error('ADMIN_EMAIL is already registered as a renter account.');
-  }
-  if (existing) {
-    if (existing.name === 'Lrental Administrator' && !process.env.ADMIN_NAME) {
-      db.prepare('UPDATE users SET name = ? WHERE id = ?').run(defaultName, existing.id);
-    }
-    return;
-  }
-
-  const legacyAdmin = db.prepare("SELECT id, name FROM users WHERE email = ? AND role = 'admin'").get('admin@lrental.local');
-  if (legacyAdmin) {
-    db.prepare('UPDATE users SET email = ?, name = ? WHERE id = ?')
-      .run(email, process.env.ADMIN_NAME || defaultName, legacyAdmin.id);
-  } else {
-    const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD || 'Admin@123', 12);
-    db.prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)')
-      .run(process.env.ADMIN_NAME || defaultName, email, hash, 'admin');
-  }
-}
-
 app.get('/api/health', (req, res) => res.json({ status: 'ok', service: 'land-rental-api' }));
 
 app.post('/api/auth/register', async (req, res) => {
@@ -145,28 +183,50 @@ app.post('/api/auth/register', async (req, res) => {
   const password = typeof req.body.password === 'string' ? req.body.password : '';
   if (name.length < 2) return res.status(400).json({ error: 'Name must be at least 2 characters.' });
   if (!isGmailAddress(email)) return res.status(400).json({ error: 'Use an email address ending in @gmail.com.' });
-  if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be 8 to 72 bytes long.' });
+  }
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
     return res.status(409).json({ error: 'An account with this email already exists.' });
   }
-  const hash = await bcrypt.hash(password, 12);
-  const result = db.prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)')
+  const hash = await bcrypt.hash(password, 10);
+  db.prepare('INSERT INTO users (name, email, password_hash, role, email_verified) VALUES (?, ?, ?, ?, 1)')
     .run(name, email, hash, 'user');
-  const user = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(result.lastInsertRowid);
-  return res.status(201).json({ token: createToken(user), user });
+  return res.status(201).json({ message: 'Account created. You can now sign in with the same email and password.' });
 });
 
-app.post('/api/auth/admin-register', async (req, res) => {
-  if (Buffer.byteLength(adminSignupKey, 'utf8') < 24) {
-    return res.status(503).json({ error: 'Admin account creation is disabled until a secure ADMIN_SIGNUP_KEY is configured.' });
+app.post('/api/auth/register-admin', async (req, res) => {
+  const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  if (name.length < 2 || name.length > 80) return res.status(400).json({ error: 'Name must be between 2 and 80 characters.' });
+  if (!isGmailAddress(email)) return res.status(400).json({ error: 'Use an email address ending in @gmail.com.' });
+  if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be 8 to 72 bytes long.' });
   }
-  const inviteCode = typeof req.body.invite_code === 'string' ? req.body.invite_code : '';
-  const suppliedKey = Buffer.from(inviteCode, 'utf8');
-  const expectedKey = Buffer.from(adminSignupKey, 'utf8');
-  if (suppliedKey.length > 256 || suppliedKey.length !== expectedKey.length || !timingSafeEqual(suppliedKey, expectedKey)) {
-    return res.status(401).json({ error: 'The admin invitation code is incorrect.' });
+  if (db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get()) {
+    return res.status(409).json({ error: 'Admin setup is already complete. Sign in with an admin account to create additional admins.' });
+  }
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    return res.status(409).json({ error: 'An account with this email already exists.' });
   }
 
+  const hash = await bcrypt.hash(password, 10);
+  const result = db.transaction(() => {
+    if (db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get()) {
+      return { status: 409, error: 'Admin setup is already complete. Sign in with an admin account to create additional admins.' };
+    }
+    if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+      return { status: 409, error: 'An account with this email already exists.' };
+    }
+    db.prepare('INSERT INTO users (name, email, password_hash, role, email_verified) VALUES (?, ?, ?, ?, 1)')
+      .run(name, email, hash, 'admin');
+    return { status: 201, message: 'Admin account created. You can now sign in with the same email and password.' };
+  })();
+  return res.status(result.status).json(result.status === 201 ? { message: result.message } : { error: result.error });
+});
+
+app.post('/api/admin/admins', authenticate, requireRole('admin'), async (req, res) => {
   const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
   const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = typeof req.body.password === 'string' ? req.body.password : '';
@@ -178,12 +238,49 @@ app.post('/api/auth/admin-register', async (req, res) => {
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
     return res.status(409).json({ error: 'An account with this email already exists.' });
   }
-  const hash = await bcrypt.hash(password, 12);
-  const result = db.prepare('INSERT OR IGNORE INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)')
+  const hash = await bcrypt.hash(password, 10);
+  const result = db.prepare('INSERT OR IGNORE INTO users (name, email, password_hash, role, email_verified) VALUES (?, ?, ?, ?, 1)')
     .run(name, email, hash, 'admin');
   if (!result.changes) return res.status(409).json({ error: 'An account with this email already exists.' });
-  const user = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(result.lastInsertRowid);
-  return res.status(201).json({ token: createToken(user), user });
+  return res.status(201).json({ message: 'Admin account created. You can now sign in with the same email and password.' });
+});
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isGmailAddress(email)) return res.status(400).json({ error: 'Enter the Gmail address used for your account.' });
+  const user = db.prepare('SELECT id, name, email FROM users WHERE email = ?').get(email);
+  if (user) {
+    try {
+      await sendAccountEmail(user, 'reset_password');
+    } catch (error) {
+      console.error('Could not send password reset email:', error.message);
+      return res.status(503).json({ error: 'The password reset email could not be sent. Check the email settings and try again.' });
+    }
+  }
+  return res.json({ message: 'If an account exists for that email, a password reset link has been sent.' });
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  const record = findAuthToken(req.body.token, 'reset_password');
+  if (!record) return res.status(400).json({ error: 'This password reset link is invalid or has expired. Request a new one and try again.' });
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be 8 to 72 bytes long.' });
+  }
+  const passwordHash = await bcrypt.hash(password, 10);
+  const reset = db.transaction(() => {
+    const currentToken = db.prepare('SELECT id, expires_at FROM auth_tokens WHERE id = ? AND token_hash = ? AND purpose = ?')
+      .get(record.id, hashAuthToken(req.body.token), 'reset_password');
+    if (!currentToken || Date.parse(currentToken.expires_at) <= Date.now()) {
+      if (currentToken) db.prepare('DELETE FROM auth_tokens WHERE id = ?').run(currentToken.id);
+      return false;
+    }
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, record.user_id);
+    db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ?').run(record.user_id, 'reset_password');
+    return true;
+  })();
+  if (!reset) return res.status(400).json({ error: 'This password reset link is invalid or has expired. Request a new one and try again.' });
+  return res.json({ message: 'Password updated. You can now sign in with your new password.' });
 });
 
 app.post('/api/auth/login', async (req, res) => {
@@ -209,7 +306,7 @@ app.get('/api/auth/me', authenticate, (req, res) => {
   return res.json({ user });
 });
 
-app.get('/api/listings', optionalAuthenticate, (req, res) => {
+app.get('/api/listings', authenticate, (req, res) => {
   const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
   const use = typeof req.query.use === 'string' ? req.query.use.trim() : '';
   const amenities = typeof req.query.amenities === 'string' ? req.query.amenities.trim() : '';
@@ -273,7 +370,7 @@ app.get('/api/listings', optionalAuthenticate, (req, res) => {
   return res.json({ listings });
 });
 
-app.get('/api/listings/:id', optionalAuthenticate, (req, res) => {
+app.get('/api/listings/:id', authenticate, (req, res) => {
   const listing = db.prepare('SELECT * FROM listings WHERE id = ? AND land_use IN (?, ?, ?, ?, ?)')
     .get(req.params.id, ...landUseTypes);
   if (!listing) return res.status(404).json({ error: 'Listing not found.' });
@@ -552,7 +649,7 @@ app.use((err, req, res, next) => {
   return res.status(500).json({ error: 'Something went wrong. Please try again.' });
 });
 
-db.initialize().then(seedAdmin).then(() => {
+db.initialize().then(() => {
   app.listen(port, () => console.log(`Land-Rental API listening on http://localhost:${port}`));
 }).catch((error) => {
   console.error('Could not initialize the Land-Rental API:', error);

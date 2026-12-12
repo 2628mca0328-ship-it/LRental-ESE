@@ -4,7 +4,15 @@ export async function api(path, options = {}) {
   const token = localStorage.getItem('lrental_token');
   const headers = { 'Content-Type': 'application/json', ...options.headers };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`${API_ROOT}/api${path}`, { ...options, headers });
+  let response;
+  try {
+    response = await fetch(`${API_ROOT}/api${path}`, { ...options, headers });
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error('Cannot reach the Land-Rental API. Start the full app from the project folder with "npm run dev", then try again.');
+    }
+    throw error;
+  }
   if (response.status === 204) return null;
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);

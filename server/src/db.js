@@ -7,6 +7,7 @@ const databasePath = process.env.LAND_RENTAL_DB || defaultDatabasePath;
 fs.mkdirSync(path.dirname(databasePath), { recursive: true });
 let sqlite;
 let sqlEngine;
+let transactionDepth = 0;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS users (
@@ -15,6 +16,15 @@ const schema = `
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('user', 'admin')),
+    email_verified INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS auth_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    purpose TEXT NOT NULL CHECK(purpose IN ('verify_email', 'reset_password')),
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE IF NOT EXISTS listings (
@@ -76,41 +86,54 @@ const initialListings = [
     title: 'Riverside growing fields',
     location: 'Nashik, Maharashtra',
     area_acres: 4.5,
-    monthly_price: 18000,
+    monthly_price: 33000,
+    legacy_monthly_price: 18000,
     land_use: 'Agriculture',
+    owner_name: 'Ramesh Patil (Demo)',
     description: 'Fertile, level soil with a year-round water source and easy road access. A thoughtful fit for seasonal crops or a small organic farm.',
     image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85',
+    legacy_image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85',
   },
   {
     title: 'Orchard land with a view',
     location: 'Coorg, Karnataka',
     area_acres: 2.2,
-    monthly_price: 24000,
+    monthly_price: 39000,
+    legacy_monthly_price: 24000,
     land_use: 'Orchard',
+    owner_name: 'Meera Rao (Demo)',
     description: 'A quiet hillside plot among mature trees, with gentle slopes, a shared access track and space to develop a small orchard.',
     image_url: 'https://images.unsplash.com/photo-1472396961693-142e6e269027?auto=format&fit=crop&w=1200&q=85',
+    legacy_image_url: 'https://images.unsplash.com/photo-1472396961693-142e6e269027?auto=format&fit=crop&w=1200&q=85',
   },
   {
     title: 'Open ground for your next idea',
     location: 'Pune, Maharashtra',
     area_acres: 1.8,
-    monthly_price: 32000,
+    monthly_price: 47000,
+    legacy_monthly_price: 32000,
     land_use: 'Commercial',
+    owner_name: 'Vikram Desai (Demo)',
     description: 'Well-connected open land near the city edge. Suitable for a nursery, storage, parking or other permitted commercial use.',
-    image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85&sat=-35',
+    image_url: 'https://images.unsplash.com/photo-1511497584788-876760111969?auto=format&fit=crop&w=1200&q=85',
+    legacy_image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85&sat=-35',
   },
   {
     title: 'Jaipur farmland for lease',
     location: 'Jaipur, Rajasthan',
     area_acres: 3.1,
-    monthly_price: 14500,
+    monthly_price: 29500,
+    legacy_monthly_price: 14500,
     land_use: 'Agriculture',
+    owner_name: 'Kavita Sharma (Demo)',
     description: 'Sunlit, spacious land with a practical boundary and nearby village access. Ideal for a careful start on your farming plans.',
-    image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85&blur=1',
+    image_url: 'https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?auto=format&fit=crop&w=1200&q=85',
+    legacy_image_url: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=1200&q=85&blur=1',
   },
 ];
 
 function persist() {
+  if (transactionDepth) return;
   fs.writeFileSync(databasePath, Buffer.from(sqlite.export()));
 }
 
@@ -138,6 +161,9 @@ const db = {
     ensureColumn('users', 'share_phone', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('users', 'share_city', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('users', 'share_bio', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('users', 'email_verified', 'INTEGER NOT NULL DEFAULT 1');
+    sqlite.run('UPDATE users SET email_verified = 1');
+    sqlite.run("DELETE FROM auth_tokens WHERE purpose = 'verify_email'");
     ensureColumn('listings', 'benefits', "TEXT NOT NULL DEFAULT ''");
     ensureColumn('listings', 'amenities', "TEXT NOT NULL DEFAULT ''");
     ensureColumn('listings', 'gallery_images', "TEXT NOT NULL DEFAULT '[]'");
@@ -148,8 +174,8 @@ const db = {
     const count = countResult[0]?.values[0][0] || 0;
     if (count === 0) {
       const insert = sqlite.prepare(`
-        INSERT INTO listings (title, location, area_acres, monthly_price, land_use, description, image_url)
-        VALUES ($title, $location, $area_acres, $monthly_price, $land_use, $description, $image_url)
+        INSERT INTO listings (title, location, area_acres, monthly_price, land_use, description, image_url, owner_name)
+        VALUES ($title, $location, $area_acres, $monthly_price, $land_use, $description, $image_url, $owner_name)
       `);
       for (const listing of initialListings) {
         insert.run({
@@ -160,9 +186,28 @@ const db = {
           $land_use: listing.land_use,
           $description: listing.description,
           $image_url: listing.image_url,
+          $owner_name: listing.owner_name,
         });
       }
       insert.free();
+    }
+    for (const listing of initialListings) {
+      sqlite.run(
+        `UPDATE listings
+         SET monthly_price = ?,
+             owner_name = CASE WHEN owner_name = '' THEN ? ELSE owner_name END,
+             image_url = CASE WHEN image_url = ? THEN ? ELSE image_url END
+         WHERE title = ? AND location = ? AND monthly_price = ?`,
+        [listing.monthly_price, listing.owner_name, listing.legacy_image_url, listing.image_url, listing.title, listing.location, listing.legacy_monthly_price],
+      );
+      sqlite.run(
+        'UPDATE listings SET owner_name = ? WHERE title = ? AND location = ? AND owner_name = ?',
+        [listing.owner_name, listing.title, listing.location, ''],
+      );
+      sqlite.run(
+        'UPDATE listings SET image_url = ? WHERE title = ? AND location = ? AND image_url = ?',
+        [listing.image_url, listing.title, listing.location, listing.legacy_image_url],
+      );
     }
     sqlite.run("UPDATE listings SET title = 'Jaipur farmland for lease' WHERE title = 'A little room to grow'");
     persist();
@@ -204,13 +249,16 @@ const db = {
   transaction(callback) {
     return (...args) => {
       sqlite.run('BEGIN');
+      transactionDepth += 1;
       try {
         const result = callback(...args);
         sqlite.run('COMMIT');
+        transactionDepth -= 1;
         persist();
         return result;
       } catch (error) {
         sqlite.run('ROLLBACK');
+        transactionDepth -= 1;
         throw error;
       }
     };
